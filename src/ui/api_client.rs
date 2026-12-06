@@ -7,7 +7,7 @@ use std::io::Read;
 use flate2::read::{DeflateDecoder, GzDecoder};
 use url::Url;
 use waki::bindings::wasi::http::{outgoing_handler, types as http_types};
-use waki::bindings::wasi::io::streams::StreamError;
+use waki::bindings::wasi::io::streams::{InputStream, OutputStream, StreamError};
 
 /// 普通 HTTP 响应结果
 pub struct HttpResponse {
@@ -54,15 +54,17 @@ pub fn execute_request(
     let (req, outgoing_body) = build_outgoing_request(method, &parsed, &owned_headers, body)?;
 
     // 发送请求体（仅当有 body 时才打开写入流）
+    // 关键修复：不用 blocking_write_and_flush。它在内部对大 body 会循环调用
+    // pollable.block()，而 iOS 宿主（wasmtime 38）的 component-model-async 在
+    // async guest task 内多次阻塞会触发 `state.guest_task.is_none()` 断言并 trap，
+    // 进而导致整个插件 driver 崩溃。改为按 check_write 额度分块 write + flush。
     if let Some(data) = body {
         if !data.is_empty() {
             let stream = outgoing_body
                 .write()
                 .map_err(|e| format!("打开请求体写入流失败: {:?}", e))?;
-            stream
-                .blocking_write_and_flush(data)
-                .map_err(|e| format!("写入请求体失败: {:?}", e))?;
-            tracing::info!("request body written: {} bytes", data.len());
+            write_body_chunked(&stream, data)?;
+            tracing::info!("request body written (chunked): {} bytes", data.len());
             drop(stream);
         }
     }
@@ -108,19 +110,8 @@ pub fn execute_request(
         .stream()
         .map_err(|_| "打开响应体流失败".to_string())?;
 
-    let mut raw = Vec::new();
-    loop {
-        match input_stream.blocking_read(1024 * 64) {
-            Ok(chunk) => {
-                if chunk.is_empty() {
-                    break;
-                }
-                raw.extend_from_slice(&chunk);
-            }
-            Err(StreamError::Closed) => break,
-            Err(e) => return Err(format!("读取响应体失败: {:?}", e)),
-        }
-    }
+    // 分块读取响应体：避免 blocking_read 在大响应上来回阻塞触发宿主断言。
+    let raw = read_stream_chunked(&input_stream)?;
 
     // 自动解压 gzip/deflate
     let body = decompress_if_needed(&raw, &resp_headers);
@@ -160,13 +151,13 @@ pub fn execute_sse(
     let (req, outgoing_body) = build_outgoing_request(method, &parsed, headers, body)?;
 
     if let Some(data) = body {
-        let stream = outgoing_body
-            .write()
-            .map_err(|_| "打开请求体写入流失败".to_string())?;
-        stream
-            .blocking_write_and_flush(data)
-            .map_err(|e| format!("写入请求体失败: {:?}", e))?;
-        drop(stream);
+        if !data.is_empty() {
+            let stream = outgoing_body
+                .write()
+                .map_err(|_| "打开请求体写入流失败".to_string())?;
+            write_body_chunked(&stream, data)?;
+            drop(stream);
+        }
     }
     http_types::OutgoingBody::finish(outgoing_body, None)
         .map_err(|_| "结束请求体失败".to_string())?;
@@ -205,7 +196,9 @@ pub fn execute_sse(
         .stream()
         .map_err(|_| "打开响应体流失败".to_string())?;
 
-    // 逐块读取并解析 SSE 事件
+    // 逐块读取并解析 SSE 事件。用非阻塞 read + pollable.block 替代 blocking_read，
+    // 规避 wasmtime 38 async guest 内多次阻塞触发的宿主断言。
+    let sse_pollable = input_stream.subscribe();
     let mut buffer = Vec::new();
     let mut event_type = "message".to_string();
 
@@ -215,12 +208,13 @@ pub fn execute_sse(
             return Ok(());
         }
 
-        let chunk = match input_stream.blocking_read(1024) {
-            Ok(c) if c.is_empty() => {
-                // 流结束
-                break;
+        let chunk = match input_stream.read(1024) {
+            Ok(c) if !c.is_empty() => c,
+            Ok(_) => {
+                // 暂时无数据：等一次可读事件后重试（不把空读当作流结束）。
+                sse_pollable.block();
+                continue;
             }
-            Ok(c) => c,
             Err(StreamError::Closed) => break,
             Err(e) => return Err(format!("读取 SSE 流失败: {:?}", e)),
         };
@@ -247,6 +241,83 @@ pub fn execute_sse(
     }
 
     Ok(())
+}
+
+/// 分块写入请求体，规避 blocking_write_and_flush 在 wasmtime 38 async guest 中
+/// 因大 body 反复阻塞触发的 `state.guest_task.is_none()` 断言。
+///
+/// 原理：WASI 的 `blocking_write_and_flush` 内部会在一个紧密循环里反复调用
+/// `pollable.block()`，每次只写宿主允许的一小段。在 wasmtime 38 的
+/// component-model-async 下，async-lift 导出的 guest task 里多次进入 blocking
+/// canon 会破坏其任务状态机并触发宿主断言 panic。这里改为显式地：
+///   1) 用 `check_write()` 查询宿主当前可接受字节数；
+///   2) 只用非阻塞 `write()` 写入这一段；
+///   3) 缓冲区满（可写额度为 0）时才 `subscribe().block()` 等一次；
+///   4) 最后 `flush()` 一次。
+/// 这样 block 的次数降到最少，并且每次 write 都是非阻塞 canon。
+fn write_body_chunked(
+    stream: &OutputStream,
+    data: &[u8],
+) -> Result<(), String> {
+    let pollable = stream.subscribe();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        // 查询宿主当前可写额度。0 表示缓冲区暂时写满，需要等一次。
+        let permit = match stream.check_write() {
+            Ok(n) => n as usize,
+            Err(StreamError::Closed) => {
+                return Err("写入请求体失败: 流已关闭".to_string());
+            }
+            Err(StreamError::LastOperationFailed(_)) => {
+                return Err("写入请求体失败: 上一次写操作失败".to_string());
+            }
+        };
+
+        if permit == 0 {
+            // 仅在确实需要时阻塞等待一次可写事件。
+            pollable.block();
+            continue;
+        }
+
+        let take = permit.min(data.len() - offset);
+        stream
+            .write(&data[offset..offset + take])
+            .map_err(|e| format!("写入请求体失败: {:?}", e))?;
+        offset += take;
+    }
+
+    // 冲刷缓冲，并等待 flush 完成。
+    stream
+        .flush()
+        .map_err(|e| format!("刷新请求体失败: {:?}", e))?;
+    pollable.block();
+    // 通过 check_write 取出 flush 期间可能产生的错误。
+    let _ = stream.check_write();
+    Ok(())
+}
+
+/// 分块读取输入流，规避 blocking_read 在大响应上的反复阻塞。
+/// 用非阻塞 read + 仅在无数据时 subscribe().block() 等待一次。
+fn read_stream_chunked(stream: &InputStream) -> Result<Vec<u8>, String> {
+    let pollable = stream.subscribe();
+    let mut raw = Vec::new();
+    loop {
+        match stream.read(64 * 1024) {
+            Ok(chunk) if !chunk.is_empty() => {
+                // 有数据：直接续读，不阻塞。
+                raw.extend_from_slice(&chunk);
+            }
+            Ok(_) => {
+                // 暂无数据但流仍开放：等一次可读事件。
+                pollable.block();
+            }
+            Err(StreamError::Closed) => break,
+            Err(StreamError::LastOperationFailed(_)) => {
+                return Err("读取响应体失败".to_string());
+            }
+        }
+    }
+    Ok(raw)
 }
 
 /// 构建 OutgoingRequest
